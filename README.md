@@ -1,3 +1,11 @@
+<p align="center">
+  <a href="https://casoukmilert.github.io/swing-trading/">
+    <img src="docs/assets/banner.svg" alt="Swing Trading" width="840">
+  </a>
+</p>
+
+<a href="https://casoukmilert.github.io/swing-trading/">⬆️ Open the Swing Trading website</a>
+
 # Swing Trading — Breakout & Pullback Scanner
 
 > A **swing trading** scanner in plain Python: finds breakouts, pullback-to-20MA setups and momentum names from daily OHLCV data, with RSI(14) since a self-contained classifier.
