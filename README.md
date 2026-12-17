@@ -5,26 +5,52 @@
 </p>
 
 <a href="https://casoukmilert.github.io/swing-trading/">⬆️ Open the Swing Trading website</a>
+<p align="center">
+<img src="https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white" alt="Python">
+<img src="https://img.shields.io/badge/license-MIT-3da639" alt="License">
+<img src="https://img.shields.io/badge/deps-stdlib%20only-0f766e" alt="Deps">
+</p>
 
-# Swing Trading — Breakout & Pullback Scanner
+<h1 align="center">Swing Trading</h1>
 
-> A **swing trading** scanner in plain Python: finds breakouts, pullback-to-20MA setups and momentum names from daily OHLCV data, with RSI(14) since a self-contained classifier.
+<p align="center"><em>Swing trading — breakout, pullback and momentum scanner from daily OHLCV.</em></p>
+
+---
 
 ## What it does
-- Detects three swing-trading setups per ticker: `breakout` (close above prior 20-day high), `pullback` (within 2% of SMA20, RSI > 50) and `momentum` (RSI ≥ 55).
-- Reads a simple daily OHLCV CSV — a small sample file is bundled.
-- Outputs a markdown table you can paste into a watchlist.
+
+- Classifies each ticker: breakout / pullback / momentum / none
+- Reads a simple daily OHLCV CSV — a sample is bundled
+- RSI(14) + SMA20, markdown watchlist output
 
 ## Quick start
+
 ```bash
+git clone https://github.com/casoukmilert/swing-trading
+cd swing-trading
 python -m swing_trading scan
-python -m swing_trading scan --csv my_ohlcv.csv
 ```
 
+Sample output:
+
+```text
+→ | NVDA | 134.13 | 50.1 | pullback |
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `scan [--csv file]` | scan a daily OHLCV csv for swing setups |
+
 ## FAQ
+
 **What is swing trading?** — Holding stocks for days to weeks to catch short-term price swings.
-**What is a breakout?** — Price closing above a prior resistance (here the 20-day high).
-**Is this investment advice?** — No.
+
+**What is a breakout?** — Price closing above a prior resistance level (here the 20-day high).
+
+**Is this investment advice?** — No — educational use only.
 
 ## Disclaimer
+
 Educational and informational use only. Not investment advice.
