@@ -69,3 +69,7 @@ Educational and informational use only. Not investment advice.
 Architecture: `core.py` (pure stdlib) → `__main__.py` (CLI) → `data/` (bundled CSV) → `docs/` (GitHub Pages landing).
 
 Code: https://github.com/casoukmilert/swing-trading
+
+## Markets & indices
+
+Works on any daily OHLCV series: Nasdaq, NYSE, S&P 500, Dow Jones Industrial Average, Russell 2000, or indices such as the Hang Seng Index and Nikkei 225.
