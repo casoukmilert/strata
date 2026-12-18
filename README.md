@@ -73,3 +73,5 @@ Code: https://github.com/casoukmilert/swing-trading
 ## Markets & indices
 
 Works on any daily OHLCV series: Nasdaq, NYSE, S&P 500, Dow Jones Industrial Average, Russell 2000, or indices such as the Hang Seng Index and Nikkei 225.
+
+<!-- Last updated: 2026-12-18 -->
