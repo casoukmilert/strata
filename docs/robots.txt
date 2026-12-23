@@ -1,0 +1,4 @@
+﻿User-agent: *
+Allow: /
+
+Sitemap: https://casoukmilert.github.io/strata/sitemap.xml
