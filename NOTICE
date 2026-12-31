@@ -1,0 +1,10 @@
+# NOTICE
+
+This repository is an adapted work.
+
+- Upstream: https://github.com/Niko1221/Strata (MIT License)
+- Changes: replaced author / repository / donation links with casoukmilert/strata and its landing page,
+  rewrote README, added the docs landing page, removed upstream CI files.
+- Sparse checkout: upstream `docs/` (55 MB of benchmark results and media) was excluded;
+  all source (engine, app, terminal, tools) is included.
+- Upstream LICENSE is retained.

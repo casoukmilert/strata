@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { sensorPace, ACTIVE_MS, IDLE_MS, WATCH_MS } from '../server/sensor-pace.mjs';
+import { readGpuTelemetry } from '../server/device-probes.mjs';
+
+test('an idle app with the Monitor out of sight asks the card rarely (#4066)', () => {
+  const idle = sensorPace({ live: false, watchedUntil: 0, now: 1_000 });
+  assert.equal(idle.intervalMs, IDLE_MS);
+  assert.equal(idle.transfer, false);
+  assert.ok(IDLE_MS >= 10 * ACTIVE_MS);
+});
+
+test('a running model or an open Monitor keeps the 3 s pace', () => {
+  assert.equal(sensorPace({ live: true, now: 1_000 }).intervalMs, ACTIVE_MS);
+  assert.equal(sensorPace({ live: true, now: 1_000 }).transfer, true);
+  const watched = sensorPace({ live: false, watchedUntil: 1_000 + WATCH_MS, now: 1_000 });
+  assert.equal(watched.intervalMs, ACTIVE_MS);
+  assert.equal(watched.transfer, false, 'the PCIe sample only means something while a model runs');
+  assert.equal(sensorPace({ live: false, watchedUntil: 1_000, now: 1_000 + 1 }).intervalMs, IDLE_MS);
+});
+
+const gpus = [{ id: 'GPU-1', vendor: 'nvidia', index: 0, sensorIndex: 0 }];
+const calls = [];
+const run = async (cmd, args) => {
+  calls.push(args[0]);
+  return args[0] === 'dmon' ? '# gpu rxpci txpci\n# Idx MB/s MB/s\n 0 12 3' : 'GPU-1, 41, 5, 1024, 30.5, 200, 4, 4, 16';
+};
+
+test('without the PCIe sample one nvidia-smi process is started, with it two', async () => {
+  calls.length = 0;
+  const idle = await readGpuTelemetry(gpus, { transfer: false, run });
+  assert.deepEqual(calls.map(c => c === 'dmon' ? 'dmon' : 'query'), ['query']);
+  assert.equal(idle[0].temperatureC, 41);
+  calls.length = 0;
+  await readGpuTelemetry(gpus, { run });
+  assert.deepEqual(calls.map(c => c === 'dmon' ? 'dmon' : 'query'), ['query', 'dmon']);
+});
+
+test('the monitor uses the pace, the Monitor screen asks while it is open, and /api/monitor marks it watched', async () => {
+  const monitor = await readFile(new URL('../server/monitor.mjs', import.meta.url), 'utf8');
+  assert.match(monitor, /sensorPace\(/);
+  assert.doesNotMatch(monitor, /sensorsAt>=3000/);
+  const index = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const route = index.match(/if \(path === '\/api\/monitor'\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(route);
+  assert.match(route, /monitor\.watch\(\);\s+if \(param\('drives'\) === '1'\) monitor\.watchDrives\(\);/);
+  assert.match(route, /if \(param\('watch'\) === '1'\) return send\(\{\}\);\s+const snapshot = monitor\.snapshot\(\)/, 'the watch-only heartbeat skips snapshot work');
+  assert.match(route, /hub\.monitorSnapshot\(snapshot\) : snapshot/, 'regular readers still get the full snapshot');
+  assert.match(index, /monitor\.setLiveProbe\(/);
+  const screen = await readFile(new URL('../src/screens/Monitor.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /api\.get\('\/api\/monitor\?drives=1&watch=1', controller\.signal\)/);
+});
+
+test('the drive-temperature reader starts only while the Monitor is watched and ends after it is gone (#4661)', async () => {
+  const monitor = await readFile(new URL('../server/monitor.mjs', import.meta.url), 'utf8');
+  assert.match(monitor, /STRATA_REAL_ENGINE==='1'&&Date\.now\(\)<drivesUntil&&Date\.now\(\)-hostStartedAt>DRIVES_AFTER_MS\?readTemperatures\(\)/);
+  assert.match(monitor, /stopTemperatures\(\)/);
+  const { readTemperatures, stopTemperatures } = await import('../server/temperature-telemetry.mjs');
+  assert.equal(typeof stopTemperatures, 'function');
+  // nothing is started by importing or by stopping: on a PC that never opens the Monitor no PowerShell and no disk query exists
+  stopTemperatures();
+  assert.deepEqual(await readTemperatures({ platform: 'darwin' }), { cpuTempC: null, ssdTempC: null });
+});
+
+test('#7682: on Windows no drive is asked for its temperature (no PowerShell, no marker) unless STRATA_DRIVE_TEMP=1', async () => {
+  const { readTemperatures, stopTemperatures } = await import('../server/temperature-telemetry.mjs');
+  stopTemperatures();
+  for (const env of [{}, { STRATA_DRIVE_TEMP: '' }, { STRATA_DRIVE_TEMP: '0' }, { STRATA_DRIVE_TEMP: 'true' }]) {
+    assert.deepEqual(await readTemperatures({ platform: 'win32', env }), { cpuTempC: null, ssdTempC: null }, JSON.stringify(env));
+  }
+  const source = await readFile(new URL('../server/temperature-telemetry.mjs', import.meta.url), 'utf8');
+  assert.match(source, /STRATA_DRIVE_TEMP \?\? ''\) !== '1'\) return \{ cpuTempC: null, ssdTempC: null \}/);
+  stopTemperatures();
+});
+
+test('#4661: the drive reader uses native NVMe bridge queries, leaves a marker across a crash, and gives up a stuck first pass', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createWindowsSsdReader } = await import('../server/temperature-telemetry.mjs');
+  const source = await readFile(new URL('../server/temperature-telemetry.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /Add-Type\s+-TypeDefinition/i, 'no inline C# compilation');
+  assert.doesNotMatch(source, /powershell\.exe|createPowerShellLoop/i, 'no PowerShell spawn');
+  const marker = () => { const m = { has: false, exists: () => m.has, write: () => { m.has = true; }, remove: () => { m.has = false; } }; return m; };
+  // a healthy first pass: the marker is there while the drives are asked and gone after the first answer
+  let clock = 1000, m = marker(), resolveTemp;
+  let reader = createWindowsSsdReader({ fetchTemp: () => new Promise(r => { resolveTemp = r; }), now: () => clock, sentinel: m });
+  assert.equal(reader.read(), null);
+  assert.equal(m.has, true, 'the marker is left before the first question');
+  resolveTemp({ ok: true, ssdTempC: 44 });
+  await new Promise(r => setImmediate(r));
+  assert.equal(m.has, false, 'the first answer clears it');
+  assert.equal(reader.read(), 44);
+  reader.stop();
+  // the host (or the PC) died in the middle of a question: the marker is still there at the next start, and the drives are never asked again
+  let calls = 0;
+  m = marker(); m.has = true;
+  reader = createWindowsSsdReader({ fetchTemp: async () => { calls++; return { ok: true, ssdTempC: 40 }; }, now: () => clock, sentinel: m });
+  assert.equal(reader.read(), null);
+  assert.equal(calls, 0, 'a marker from a crashed question means nothing is started');
+  assert.equal(reader.off, true);
+  // a first pass that never answers is ended for good and the marker stays
+  m = marker(); clock = 1000;
+  reader = createWindowsSsdReader({ fetchTemp: () => new Promise(() => {}), now: () => clock, sentinel: m, firstPassMs: 45000 });
+  reader.read();
+  clock += 46000;
+  assert.equal(reader.read(), null);
+  assert.equal(reader.off, true);
+  assert.equal(m.has, true);
+  reader.stop();
+  // a marker that cannot be written means no question either
+  calls = 0;
+  reader = createWindowsSsdReader({ fetchTemp: async () => { calls++; return { ok: true, ssdTempC: 40 }; }, now: () => clock, sentinel: { exists: () => false, write: () => { throw new Error('read-only'); }, remove() {} } });
+  assert.equal(reader.read(), null);
+  assert.equal(calls, 0);
+});
+
+test('#4661: only the Monitor screen asks for the drives; the start-up fetch and the Models page do not', async () => {
+  const { readFile, readdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const hits = [];
+  const walk = async dir => { for (const entry of await readdir(dir, { withFileTypes: true })) { const p = join(dir, entry.name); if (entry.isDirectory()) await walk(p); else if (/\.(ts|tsx)$/.test(entry.name) && /drives=1/.test(await readFile(p, 'utf8'))) hits.push(entry.name); } };
+  await walk(new URL('../src', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  assert.deepEqual(hits, ['Monitor.tsx']);
+  const monitor = await import('../server/monitor.mjs');
+  assert.equal(typeof monitor.watchDrives, 'function');
+  assert.ok(monitor.DRIVES_AFTER_MS >= 60000);
+});

@@ -1,0 +1,509 @@
+import { tr } from '../lib/i18n';
+/**
+ * Strata primitives.
+ *
+ * These wrap the kit's own component classes (`st-*` from ui/components.css)
+ * rather than inventing a parallel set, so the app and the design reference stay
+ * the same system. Anything added here is a documented extension that only uses
+ * kit tokens — see src/styles/app.css.
+ */
+import { createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type AriaAttributes, type CSSProperties, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { cx, userError } from '../lib/format';
+import { useCopy } from '../lib/use-copy';
+import { plainFailure } from '../lib/plain-errors';
+import { dismissActionError, dismissToast, holdToast, releaseToast, useStore } from '../lib/store';
+import { isTopSurface, useSurfaceFocus } from '../lib/focus';
+import { measureFrame, placeAnchored } from '../lib/overlay-place';
+/* -------------------------------------------------------------------- icon */
+export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
+// Authored for the shell: see docs/design-system-notes.md.
+ | 'panel' | 'panel-right' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bench' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'reddit' | 'skills' | 'social-x' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
+export function Icon({ name, size, className, style, }: {
+    name: IconName;
+    size?: number;
+    className?: string;
+    style?: CSSProperties;
+}) {
+    return (<svg className={cx('st-icon', className)} style={{ width: size, height: size, ...style }} aria-hidden="true" focusable="false">
+      <use href={`/icons/sprite.svg?v=4#i-${name}`}/>
+    </svg>);
+}
+/* ------------------------------------------------------------------ button */
+type BtnProps = AriaAttributes & {
+    children?: ReactNode;
+    variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
+    size?: 'sm' | 'md' | 'lg';
+    icon?: IconName;
+    iconRight?: IconName;
+    block?: boolean;
+    title?: string;
+    disabled?: boolean;
+    active?: boolean;
+    type?: 'button' | 'submit';
+    onClick?: () => void;
+    className?: string;
+};
+export function Btn({ children, variant = 'secondary', size = 'md', icon, iconRight, block, title, disabled, active, type = 'button', onClick, className, ...aria }: BtnProps) {
+    return (<button {...aria} type={type} title={tr(title)} disabled={disabled} onClick={onClick} className={cx('st-btn', `st-btn--${variant}`, size === 'sm' && 'st-btn--sm', size === 'lg' && 'st-btn--lg', block && 'st-btn--block', active && 'st-btn--active', className)}>
+      {tr(icon ? <Icon name={icon}/> : null)}
+      {tr(children)}
+      {tr(iconRight ? <Icon name={iconRight}/> : null)}
+    </button>);
+}
+export function IconBtn({ name, title, onClick, disabled, active, size = 19, }: {
+    name: IconName;
+    title: string;
+    onClick?: () => void;
+    disabled?: boolean;
+    /** Renders in the pressed state — used by the sidebar's search toggle. */
+    active?: boolean;
+    size?: number;
+}) {
+    return (<button type="button" className={cx('st-btn st-btn--icon', active && 'is-on')} aria-pressed={active} title={tr(title)} aria-label={tr(title)} onClick={onClick} disabled={disabled}>
+      <Icon name={name} size={size}/>
+    </button>);
+}
+/* ------------------------------------------------------------------- panel */
+export function Panel({ children, className, pad, }: {
+    children: ReactNode;
+    className?: string;
+    pad?: boolean;
+    accent?: boolean;
+}) {
+    return <section className={cx('st-card', !pad && 'st-card--flush', className)}>{tr(children)}</section>;
+}
+/* --------------------------------------------------------------------- bar */
+export function Bar({ value, tone = 'accent', size, indeterminate, label = 'Progress', }: {
+    value: number;
+    tone?: 'accent' | 'info' | 'warn' | 'danger';
+    size?: 'sm' | 'lg';
+    indeterminate?: boolean;
+    label?: string;
+}) {
+    indeterminate ||= !Number.isFinite(value);
+    const percent = indeterminate ? 0 : Math.max(0, Math.min(100, value));
+    return (<div className={cx('st-progress', size === 'sm' && 'st-progress--sm', size === 'lg' && 'st-progress--lg', indeterminate && 'st-progress--indeterminate')} data-tone={tone === 'accent' ? undefined : tone} role="progressbar" aria-label={tr(label)} aria-valuenow={indeterminate ? undefined : Math.round(percent)} aria-valuemin={0} aria-valuemax={100}>
+      <div className="st-progress__bar" style={{ width: indeterminate ? undefined : `${percent}%` }}/>
+    </div>);
+}
+/* ---------------------------------------------------------------- segments */
+export function Seg<T extends string>({ value, options, onChange, ariaLabel, panelId, }: {
+    value: T;
+    /** `title` explains a label that has to stay short to fit the control. */
+    options: {
+        value: T;
+        label: string;
+        icon?: IconName;
+        title?: string;
+        disabled?: boolean;
+    }[];
+    onChange: (v: T) => void;
+    ariaLabel?: string;
+    /** Supply the associated panel ID for actual tabs; omit for segmented values. */
+    panelId?: string;
+}) {
+    const tabStop = options.find(o => o.value === value && !o.disabled) ?? options.find(o => !o.disabled);
+    return (<div className="st-tabs" role={panelId ? 'tablist' : 'radiogroup'} aria-label={tr(ariaLabel)}>
+      {tr(options.map((o) => (<button key={o.value} type="button" role={panelId ? 'tab' : 'radio'} id={panelId ? `${panelId}-tab-${o.value}` : undefined} className="st-tab" aria-checked={panelId ? undefined : value === o.value} aria-selected={panelId ? value === o.value : undefined} aria-controls={panelId} disabled={o.disabled} tabIndex={tabStop === o ? 0 : -1} onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+                if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key))
+                    return;
+                e.preventDefault();
+                const available = options.map((item, index) => ({ item, index })).filter(({ item }) => !item.disabled);
+                const at = available.findIndex(({ item }) => item === o);
+                const right = getComputedStyle(e.currentTarget).direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
+                const nextAt = e.key === 'Home' ? 0 : e.key === 'End' ? available.length - 1 : (at + (e.key === right || e.key === 'ArrowDown' ? 1 : -1) + available.length) % available.length;
+                const next = available[nextAt]?.index;
+                if (next === undefined)
+                    return;
+                onChange(options[next].value);
+                (e.currentTarget.parentElement?.children[next] as HTMLElement)?.focus();
+            }} title={tr(o.title)} onClick={() => onChange(o.value)}>
+          {tr(o.icon ? <Icon name={o.icon}/> : null)}{tr(o.label)}
+        </button>)))}
+    </div>);
+}
+/* ------------------------------------------------------------------ fields */
+const FieldContext = createContext<{
+    label: string;
+    description?: string;
+} | null>(null);
+export function Field({ label, hint, impact, children, wide, settingsTarget }: {
+    settingsTarget?: string;
+    label: ReactNode;
+    hint?: ReactNode;
+    /** What the current value actually costs. Shown where the choice is made
+     *  rather than only in a summary elsewhere on the screen. */
+    impact?: ReactNode;
+    children: ReactNode;
+    wide?: boolean;
+}) {
+    const id = useId();
+    return (<FieldContext.Provider value={{ label: `${id}-label`, description: hint || impact ? `${id}-description` : undefined }}>
+    <div className="field" data-settings-target={settingsTarget} role="group" aria-labelledby={`${id}-label`}>
+      <div className="field__main">
+        <div className="field__label" id={`${id}-label`}>{tr(label)}</div>
+        <div id={`${id}-description`}>
+          {tr(hint ? <div className="field__hint">{tr(hint)}</div> : null)}
+          {tr(impact ? <div className="field__impact">{tr(impact)}</div> : null)}
+        </div>
+      </div>
+      <div className={cx('field__control', wide && 'field__control--wide')}>{tr(children)}</div>
+    </div>
+    </FieldContext.Provider>);
+}
+/**
+ * A listbox styled as a Strata field.
+ *
+ * This replaces a native `<select>`, whose popup the OS draws — on macOS a dark
+ * system menu with a blue highlight, which shared nothing with the rest of the
+ * app. Owning the popup means owning the whole interaction, so this implements
+ * the full combobox pattern: focus stays on the trigger with
+ * `aria-activedescendant` tracking the highlighted option, and the popup renders
+ * through a portal so it can never end up nested inside another glass surface.
+ */
+export function Select<T extends string>({ value, valueSuffix, options, onChange, ariaLabel, initialFocus, disabled = false, menuSize = 'standard', menuMinWidth, menuWidth, menuClassName, optionIcon, singleLine = false, translateLabels = true, }: {
+    value: T;
+    valueSuffix?: ReactNode;
+    /** Keep custom names and font families verbatim. */
+    translateLabels?: boolean;
+    /** `title` explains a label that has to stay short to fit the control. */
+    options: {
+        value: T;
+        label: string;
+        title?: string;
+        detail?: string;
+        disabled?: boolean;
+    }[];
+    onChange: (v: T) => void;
+    ariaLabel?: string;
+    disabled?: boolean;
+    initialFocus?: boolean;
+    menuSize?: 'standard' | 'comfortable';
+    menuMinWidth?: number;
+    /** Override popup width while keeping the trigger unchanged. */
+    menuWidth?: number;
+    menuClassName?: string;
+    optionIcon?: (value: T) => IconName;
+    singleLine?: boolean;
+}) {
+    const field = useContext(FieldContext);
+    const listId = useId();
+    const triggerRef = useRef<HTMLButtonElement>(null);
+    const popupRef = useRef<HTMLDivElement>(null);
+    const [open, setOpen] = useState(false);
+    const [placed, setPlaced] = useState<{
+        left: number;
+        top: number;
+        width: number;
+        maxHeight: number;
+    } | null>(null);
+    // A native snapshot can reorder or remove options while the menu is open.
+    // Enter must never accept whatever happened to replace the highlighted row.
+    const [highlight, setHighlight] = useState<T>();
+    const cursor = open ? options.findIndex(o => !o.disabled && o.value === highlight) : -1;
+    const search = useRef({ text: '', at: 0 });
+    const current = options.find((o) => o.value === value);
+    const optionLabel = (label: string) => translateLabels ? tr(label) : label;
+    const close = useCallback((refocus = true) => {
+        setOpen(false);
+        search.current.text = '';
+        if (refocus)
+            triggerRef.current?.focus();
+    }, []);
+    /* Where the list goes, in screen pixels, written in the page's own pixels (lib/overlay-place.ts; the page may be scaled by "Interface size", #4653):
+       below its button when the whole list fits there, else above, else the side with more room; as tall as the list needs, and no taller than
+       the room (it then scrolls, using all of it). It used to be capped at 320 px whatever the window, and opened upward by a transform that
+       sent it off the top of a short window. `measured` is the rendered popup, when there is one. */
+    const placeList = useCallback((measured: HTMLElement | null) => {
+        const el = triggerRef.current;
+        if (!el)
+            return null;
+        const { scale, viewport } = measureFrame();
+        const r = el.getBoundingClientRect();
+        const width = Math.min((menuWidth ?? Math.max(r.width / scale, menuMinWidth ?? (menuSize === 'comfortable' ? 340 : 180))) * scale, viewport.width - 24);
+        const natural = measured
+            ? measured.scrollHeight * scale + (measured.getBoundingClientRect().height - measured.clientHeight * scale)
+            : (options.length * (menuSize === 'comfortable' ? 52 : 38) + 12) * scale;
+        const p = placeAnchored({ anchor: r, size: { width, height: natural }, viewport, scale, gapBelow: 6, gapAbove: 6 });
+        return { left: p.left, top: p.top, width: width / scale, maxHeight: p.maxHeight };
+    }, [options.length, menuSize, menuMinWidth, menuWidth]);
+    const openMenu = useCallback(() => {
+        const next = placeList(null);
+        if (!next)
+            return;
+        setPlaced(next);
+        setHighlight(options.find(o => o.value === value && !o.disabled)?.value ?? options.find(o => !o.disabled)?.value);
+        setOpen(true);
+    }, [options, value, placeList]);
+    // Once the list is on the screen its real height is known: place it again with that.
+    useLayoutEffect(() => {
+        if (!open)
+            return;
+        const next = placeList(popupRef.current);
+        if (next)
+            setPlaced(next);
+    }, [open, placeList]);
+    // The popup is fixed-positioned, so it has to follow its trigger.
+    useEffect(() => {
+        if (!open)
+            return undefined;
+        const reposition = () => {
+            const next = placeList(popupRef.current);
+            if (next)
+                setPlaced(next);
+        };
+        const onDocDown = (e: PointerEvent) => {
+            if (!triggerRef.current?.contains(e.target as Node) && !popupRef.current?.contains(e.target as Node))
+                close(false);
+        };
+        window.addEventListener('scroll', reposition, true);
+        window.addEventListener('resize', reposition);
+        document.addEventListener('pointerdown', onDocDown, true);
+        return () => {
+            window.removeEventListener('scroll', reposition, true);
+            window.removeEventListener('resize', reposition);
+            document.removeEventListener('pointerdown', onDocDown, true);
+        };
+    }, [open, close, placeList]);
+    useLayoutEffect(() => {
+        if (!open) return;
+        if (disabled || !options.length) close(false);
+        else if (cursor < 0) setHighlight(undefined);
+    }, [open, cursor, options.length, disabled, close]);
+    useEffect(() => {
+        if (open && cursor >= 0)
+            document.getElementById(`${listId}-${cursor}`)?.scrollIntoView({ block: 'nearest' });
+    }, [open, cursor, listId]);
+    function move(from: number, step: 1 | -1) {
+        for (let count = 0; count < options.length; count++) {
+            from = (from + step + options.length) % options.length;
+            if (!options[from].disabled) {
+                setHighlight(options[from].value);
+                return;
+            }
+        }
+    }
+    function onKeyDown(e: React.KeyboardEvent) {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (!open) {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openMenu();
+            }
+            return;
+        }
+        switch (e.key) {
+            case 'Escape':
+                e.preventDefault();
+                e.stopPropagation();
+                close();
+                break;
+            case 'ArrowDown':
+                e.preventDefault();
+                move(cursor, 1);
+                break;
+            case 'ArrowUp':
+                e.preventDefault();
+                move(cursor < 0 ? 0 : cursor, -1);
+                break;
+            case 'Home':
+                e.preventDefault();
+                move(-1, 1);
+                break;
+            case 'End':
+                e.preventDefault();
+                move(0, -1);
+                break;
+            case 'Enter':
+            case ' ':
+                e.preventDefault();
+                if (cursor < 0) return;
+                onChange(options[cursor].value);
+                close();
+                break;
+            case 'Tab':
+                close(false);
+                break;
+            default: {
+                // Typeahead: consecutive letters narrow the match, as a native select does.
+                if (e.key.length !== 1 || !/\S/.test(e.key))
+                    return;
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                e.preventDefault();
+                const now = performance.now();
+                const next = (now - search.current.at < 750 ? search.current.text : '') + e.key.toLowerCase();
+                const from = next.length === 1 ? cursor + 1 : Math.max(0, cursor);
+                const ordered = [...options.slice(from), ...options.slice(0, from)];
+                const hit = ordered.find((o) => !o.disabled && optionLabel(o.label).toLowerCase().startsWith(next));
+                const restart = !hit && next.length > 1 ? options.find((o) => !o.disabled && optionLabel(o.label).toLowerCase().startsWith(e.key.toLowerCase())) : null;
+                const target = hit ?? restart;
+                search.current = { text: restart ? e.key.toLowerCase() : hit ? next : '', at: now };
+                if (target)
+                    setHighlight(target.value);
+            }
+        }
+    }
+    return (<>
+      <button ref={triggerRef} data-initial-focus={initialFocus || undefined} type="button" className="st-input select select__trigger" role="combobox" disabled={disabled} aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? listId : undefined} aria-label={tr(ariaLabel)} aria-labelledby={ariaLabel ? undefined : field?.label} aria-describedby={field?.description} aria-activedescendant={open && cursor >= 0 ? `${listId}-${cursor}` : undefined} onClick={() => (open ? close() : openMenu())} onKeyDown={onKeyDown}>
+        <span className="select__value">{valueSuffix ? <><span>{optionLabel(current?.label ?? '')}</span>{valueSuffix}</> : optionLabel(current?.label ?? '')}</span>
+        <Icon name="chevron" size={16}/>
+      </button>
+      {open && cursor < 0 && <span className="sr-only" role="status">{tr(options.some(o => !o.disabled) ? 'Choices changed. Select an option.' : 'No options available.')}</span>}
+      {tr(open && placed
+            ? createPortal(<div ref={popupRef} id={listId} className={cx('select__pop', menuSize === 'comfortable' && 'select__pop--comfortable', singleLine && 'select__pop--single-line', menuClassName)} role="listbox" aria-label={tr(ariaLabel)} style={{ left: placed.left, top: placed.top, width: placed.width, maxHeight: placed.maxHeight, zIndex: triggerRef.current?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)' }}>
+              {tr(options.map((o, i) => (<div key={o.value} id={`${listId}-${i}`} role="option" aria-selected={o.value === value} aria-disabled={o.disabled || undefined} tabIndex={-1} className="select__opt" data-active={i === cursor || undefined} onMouseMove={() => { if (!o.disabled && cursor !== i) setHighlight(o.value); }} onMouseDown={(e) => e.preventDefault()} onClick={() => {
+                        if (o.disabled)
+                            return;
+                        onChange(o.value);
+                        close();
+                    }}>
+                  {tr(optionIcon ? <span className="select__option-icon"><Icon name={optionIcon(o.value)} size={20}/></span> : <span className="select__tick">{tr(o.value === value ? <Icon name="check" size={14}/> : null)}</span>)}
+                  <span className="select__option-label" title={o.title ? tr(o.title) : singleLine ? optionLabel(o.label) : undefined}>{optionLabel(o.label)}{o.detail && <small className="select__detail">{o.detail}</small>}</span>
+                  {tr(optionIcon && o.value === value ? <Icon name="check" size={15} className="select__option-check"/> : null)}
+                </div>)))}
+            </div>, document.body)
+            : null)}
+    </>);
+}
+/** One modal surface for confirmations and narrow-screen inspectors. */
+export function Dialog({ open, title, onClose, closing, onClosed, children, actions, headerActions, compact = false, sheet = false, wide = false, hideTitle = false, className, noClose = false }: {
+    open: boolean;
+    title: ReactNode;
+    onClose: () => void;
+    children: ReactNode;
+    actions?: ReactNode;
+    headerActions?: ReactNode;
+    compact?: boolean;
+    sheet?: boolean;
+    wide?: boolean;
+    hideTitle?: boolean;
+    className?: string;
+    /** Opt in to a CSS exit while the content and focus boundary are still mounted. */
+    closing?: boolean;
+    onClosed?: () => void;
+    /** No close button: the person must use the dialog's own buttons (a move that is running). */
+    noClose?: boolean;
+}) {
+    const ref = useRef<HTMLElement>(null);
+    const id = useId();
+    const finish = useRef(onClosed);
+    finish.current = onClosed;
+    useLayoutEffect(() => {
+        if (!open || !closing || !ref.current) return;
+        let cancelled = false;
+        // Wait for this surface only. A spinner in its children must never keep it open.
+        const motion = ref.current.getAnimations?.() ?? [];
+        void Promise.allSettled(motion.map(a => a.finished)).then(() => {
+            if (!cancelled) finish.current?.();
+        });
+        return () => { cancelled = true; };
+    }, [closing, open]);
+    useSurfaceFocus(open, ref);
+    useEffect(() => {
+        if (!open)
+            return;
+        const close = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !e.defaultPrevented && isTopSurface(ref.current)) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                onClose();
+            }
+        };
+        document.addEventListener('keydown', close);
+        return () => document.removeEventListener('keydown', close);
+    }, [open, onClose]);
+    if (!open)
+        return null;
+    return createPortal(<div className="dialog-layer" data-closing={closing || undefined}>
+    <div className="dialog-scrim" onClick={onClose} aria-hidden="true"/>
+    <section ref={ref} inert={closing || undefined} className={cx(`${sheet ? 'dialog-surface dialog-surface--sheet' : 'dialog-surface'}${wide ? ' dialog-surface--wide' : ''}${compact ? ' dialog-surface--compact' : ''}`, className)} role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
+      <header className="dialog-head"><h2 className={hideTitle ? 'sr-only' : 'h3'} id={id}>{tr(title)}</h2><div className="dialog-head__actions">{tr(headerActions)}{noClose ? null : <IconBtn name="x" title={typeof title === 'string' ? tr("Close {0}", [title]) : tr("Close")} onClick={onClose}/>}</div></header>
+      <div className="dialog-body">{tr(children)}</div>
+      {tr(actions ? <footer className="dialog-actions">{tr(actions)}</footer> : null)}
+    </section>
+  </div>, document.body);
+}
+/* ------------------------------------------------------------------- empty */
+export function StateMark({ icons }: { icons: [IconName, IconName, IconName] }) {
+    return <div className="state-mark" aria-hidden="true">
+        <Icon name={icons[0]} size={24}/><Icon name={icons[1]} size={36}/><Icon name={icons[2]} size={24}/>
+    </div>;
+}
+export function Empty({ icon = 'info', mark, title, body, action, }: {
+    mark?: [IconName, IconName, IconName];
+    icon?: IconName;
+    title: string;
+    body?: ReactNode;
+    action?: ReactNode;
+}) {
+    return (<div className="empty">
+      {mark ? <StateMark icons={mark}/> : <span className="empty__icon"><Icon name={icon} size={22}/></span>}
+      <div className="empty__title" role="status">{tr(title)}</div>
+      {tr(body ? (<div className="small muted" style={{ maxWidth: 460 }}>
+          {tr(body)}
+        </div>) : null)}
+      {tr(action ? <div className="empty__actions">{tr(action)}</div> : null)}
+    </div>);
+}
+/* ------------------------------------------------------- failed actions ---
+   One component for every failure a screen needs to report. The rule this
+   encodes (plan 14): wherever a failure is reported, the surface that failed
+   offers the retry — a toast may summarise but must not be the only record.
+   Kept here so the treatment lands once rather than once per screen. */
+export function ActionError() {
+    const actionError = useStore((s) => s.actionError);
+    if (!actionError)
+        return null;
+    return <div className="verror row row--between"><ErrorNotice message={`${actionError.label}: ${userError(actionError.message)}`} onRetry={() => actionError.retry()}/><Btn variant="ghost" size="sm" onClick={() => dismissActionError()}>{tr("Dismiss")}</Btn></div>;
+}
+/* ------------------------------------------------------------------ toasts */
+export function Toasts() {
+    const toasts = useStore((s) => s.toasts);
+    const localRecovery = useStore(s => s.sessionSave?.failedIds.length === 1 && s.sessionSave.failedIds[0] === s.activeSession);
+    if (!toasts.length)
+        return null;
+    const iconFor = { success: 'check', info: 'info', warn: 'warning', error: 'error' } as const;
+    return (<div className="st-toasts" aria-live="polite">
+      {tr(toasts.map((t) => (<div key={t.id} className="st-toast st-toast--toned" data-tone={t.tone} data-local-recovery={localRecovery && t.title === 'Some chats could not be saved' || undefined} data-leaving={t.leaving || undefined} onMouseEnter={() => holdToast(t.id)} onMouseLeave={() => releaseToast(t.id)} onFocusCapture={() => holdToast(t.id)} onBlurCapture={() => releaseToast(t.id)}>
+          <span className="st-toast__icon">
+            <Icon name={iconFor[t.tone]} size={15}/>
+          </span>
+          <div className="st-toast__main">
+            <div className="st-toast__title">{tr(t.title)}</div>
+            {tr(t.body ? <div className="st-toast__body" title={typeof t.body === 'string' ? tr(t.body) : undefined}>{tr(t.body)}</div> : null)}
+            {tr(t.action ? <button type="button" className="st-btn st-btn--sm st-toast__act" onClick={t.action.run}>{tr(t.action.label)}</button> : null)}
+          </div>
+          <button type="button" className="st-btn st-btn--icon st-btn--sm st-toast__close" onClick={() => dismissToast(t.id)} aria-label={tr("Dismiss")}>
+            <Icon name="x" size={12}/>
+          </button>
+        </div>)))}
+    </div>);
+}
+/* ------------------------------------------------------------------ metric */
+/** Shared, announced error with a cause and a concrete recovery action. */
+export function ErrorNotice({ message, next, action, onRetry, detail, secondary, onDismiss }: {
+    message: string;
+    next?: string;
+    action?: string;
+    onRetry?: () => void;
+    detail?: string;
+    /** A second way out, beside the first (a context error offers two). */
+    secondary?: { label: string; onClick: () => void };
+    onDismiss?: () => void;
+}) {
+    const { copied, copy } = useCopy();
+    // A known failure is shown as a sentence and a next step; the original text stays under Details for experts.
+    const plain = plainFailure(message);
+    const known = plain.kind !== 'plain';
+    const nextStep = known ? (plain.next ? tr(plain.next) : next) : next;
+    const raw = detail ?? (known ? plain.detail : undefined);
+    const copyWord = tr('copy');
+    const copyLabel = copyWord ? copyWord[0].toUpperCase() + copyWord.slice(1) : 'Copy';
+    // An unrecognised failure still goes through plainFailure: it peels an
+    // `{"error":"…"}` body down to the sentence, where userError only capitalised
+    // the JSON and showed an object to the person.
+    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void copy(raw, tr("Details")); }}><Icon name={copied ? "check" : "copy"} size={14}/><span role="status">{copied ? tr("Copied") : copyLabel}</span></button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
+}
+export function PreviewBadge() { const demo = useStore(s => s.library?.mode === 'simulated'); return demo ? <span className="preview-badge">{tr("Preview build")}</span> : null; }

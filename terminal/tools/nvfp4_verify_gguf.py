@@ -1,0 +1,260 @@
+"""tools/nvfp4_verify_gguf.py - check a converted NVFP4 GGUF against its ModelOpt source, and a PLE GGUF against it.
+
+    python tools/nvfp4_verify_gguf.py --model <ModelOpt dir> --gguf <converted.gguf> [--ple-gguf <PLE gguf>]
+
+nvfp4_verify.py proves the repack function is lossless. This checks what was actually written, where the
+converter's own bookkeeping could go wrong without the function being wrong:
+
+  * expert order: 512 experts are sorted and stacked per (layer, projection); expert e of the stacked tensor
+    must be the source's expert e - checked bit for bit (signed zeros normalised) on sampled (layer, expert);
+  * scale order: `.scale[e]` must be that expert's weight_scale_2;
+  * the dense policy: every tensor's type against the policy, and every non-PLE tensor name of the reference
+    layout present;
+  * the PLE table (with --ple-gguf): the engine will read another file's table (IQ4_NL, Q4_0, Q5_0, Q5_1, Q8_0,
+    BF16, or the FP8 table ple_fp8_pack.py writes), which is only valid if it is the same table. Sampled rows of it
+    are compared with this checkpoint's FP8 rows by cosine similarity - two quantizations of one table agree to
+    ~0.99, different tables do not, and the FP8 table itself gives 1.0.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import random
+import sys
+
+import numpy as np
+import torch
+from safetensors import safe_open
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _paths import add_gguf_py, gguf_lib  # noqa: E402
+add_gguf_py()                                           # nvfp4_verify (below) loads llama.cpp's converter, which imports gguf-py itself
+_gguf = gguf_lib()                                      # the reader and dequantizers: tools/strata_gguf.py
+GGUFReader, Q, quants = _gguf.GGUFReader, _gguf.GGMLQuantizationType, _gguf.quants
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from nvfp4_verify import modelopt_dequant  # noqa: E402
+
+PROJ = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}
+
+
+def tensor_map(reader: GGUFReader) -> dict:
+    return {t.name: t for t in reader.tensors}
+
+
+def _infer_expert_grid(T: dict) -> tuple[int, int]:
+    layers = sorted({int(n.split(".")[1]) for n in T if n.startswith("blk.") and n.endswith(".ffn_gate_exps.weight")})
+    if not layers or layers != list(range(len(layers))):
+        raise ValueError("unexpected expert layers in GGUF: %r" % (layers,))
+    n_experts = int(T["blk.0.ffn_gate_exps.weight"].shape[2])
+    return len(layers), n_experts
+
+
+def check_experts(model: pathlib.Path, T: dict, samples: int, rng: random.Random) -> int:
+    index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    n_layers, n_experts = _infer_expert_grid(T)
+    bad = 0
+    # Verify complete .scale and .input_scale tensors on every (layer, role) so CalibratedW4A4 engages on sm_120a.
+    n_scale_ok = n_iscale_ok = 0
+    for layer in range(n_layers):
+        for role in PROJ:
+            stem = "blk.%d.ffn_%s_exps" % (layer, role)
+            s_t = T.get(stem + ".scale")
+            is_t = T.get(stem + ".input_scale")
+            if s_t is None or s_t.tensor_type != Q.F32 or list(s_t.shape) != [n_experts]:
+                print("  MISSING/BAD %s.scale: %s" % (stem, None if s_t is None else (s_t.tensor_type.name, list(s_t.shape))))
+                bad += 1
+            else:
+                arr = np.asarray(s_t.data, dtype=np.float32).reshape(-1)
+                if not np.all(np.isfinite(arr) & (arr > 0)):
+                    print("  NON-POSITIVE/NAN %s.scale" % stem)
+                    bad += 1
+                else:
+                    n_scale_ok += 1
+            if is_t is None or is_t.tensor_type != Q.F32 or list(is_t.shape) != [n_experts]:
+                print("  MISSING/BAD %s.input_scale: %s" % (stem, None if is_t is None else (is_t.tensor_type.name, list(is_t.shape))))
+                bad += 1
+            else:
+                arr = np.asarray(is_t.data, dtype=np.float32).reshape(-1)
+                if not np.all(np.isfinite(arr) & (arr > 0)):
+                    print("  NON-POSITIVE/NAN %s.input_scale" % stem)
+                    bad += 1
+                else:
+                    n_iscale_ok += 1
+    print("  scale completeness: .scale %d/%d ok, .input_scale %d/%d ok (n_layers=%d, n_experts=%d)"
+          % (n_scale_ok, n_layers * len(PROJ), n_iscale_ok, n_layers * len(PROJ), n_layers, n_experts))
+
+    for _ in range(samples):
+        layer, expert, role = rng.randrange(n_layers), rng.randrange(n_experts), rng.choice(list(PROJ))
+        g = T["blk.%d.ffn_%s_exps.weight" % (layer, role)]
+        s = T["blk.%d.ffn_%s_exps.scale" % (layer, role)]
+        ins = T["blk.%d.ffn_%s_exps.input_scale" % (layer, role)]
+        if g.tensor_type != Q.NVFP4:
+            print("  blk.%d.ffn_%s_exps is %s, not NVFP4" % (layer, role, g.tensor_type.name))
+            bad += 1
+            continue
+        raw = np.asarray(g.data).reshape(n_experts, -1)[expert]            # one expert's block_nvfp4 bytes
+        rows = int(g.shape[1])                                             # ggml shape: [cols, rows, experts]
+        cols = int(g.shape[0])
+        got = quants.dequantize(np.ascontiguousarray(raw), Q.NVFP4).reshape(rows, cols).astype(np.float32)
+        scale_file = float(np.asarray(s.data).reshape(-1)[expert])
+        iscale_file = float(np.asarray(ins.data).reshape(-1)[expert])
+        src = "model.language_model.layers.%d.mlp.experts.%d.%s.weight" % (layer, expert, PROJ[role])
+        with safe_open(model / index[src], framework="pt") as f:
+            w = f.get_tensor(src)
+            sc = f.get_tensor(src.replace(".weight", ".weight_scale"))
+            s2 = f.get_tensor(src.replace(".weight", ".weight_scale_2"))
+            isc = f.get_tensor(src.replace(".weight", ".input_scale"))
+        ref = modelopt_dequant(w, sc, s2)
+        got = got * np.float32(scale_file)
+        same = np.array_equal((ref + np.float32(0)).view(np.uint32), (got + np.float32(0)).view(np.uint32))
+        scale_ok = scale_file == float(s2.float())
+        iscale_ok = iscale_file == float(isc.float())
+        print("  blk.%-2d expert %-3d %-4s  weights %s  scale %s (%.6g)  input_scale %s (%.6g)"
+              % (layer, expert, role, "bitwise" if same else "DIFFER ", "ok" if scale_ok else "WRONG", scale_file,
+                 "ok" if iscale_ok else "WRONG", iscale_file))
+        bad += (not same) + (not scale_ok) + (not iscale_ok)
+    return bad
+
+
+def check_policy(T: dict, reference: pathlib.Path | None) -> int:
+    bf16 = ("hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
+            "ssm_alpha", "ssm_beta", "indexer.q_proj", "indexer.k_proj", "ple_value", "ple_key",
+            "ffn_gate_inp", "ffn_gate_inp_shexp", "output_hc_down", "output_hc_up")
+    bad = 0
+    counts: dict[str, int] = {}
+    for name, t in T.items():
+        typ = t.tensor_type.name
+        counts[typ] = counts.get(typ, 0) + 1
+        stem = name.rsplit(".weight", 1)[0].split(".", 2)[-1] if name.startswith("blk.") else name.rsplit(".weight", 1)[0]
+        if name.endswith("_exps.weight") and typ != "NVFP4":
+            bad += 1; print("  policy: %s is %s" % (name, typ))
+        elif any(name.endswith(b + ".weight") for b in bf16) and typ != "BF16":
+            bad += 1; print("  policy: %s is %s, expected BF16" % (name, typ))
+        elif name in ("token_embd.weight", "output.weight") and typ != "Q8_0":
+            bad += 1; print("  policy: %s is %s, expected Q8_0" % (name, typ))
+    print("  types: " + ", ".join("%s x%d" % kv for kv in sorted(counts.items(), key=lambda kv: -kv[1])))
+    if reference and reference.exists():
+        want = {line.rsplit(":", 1)[0].strip() for line in reference.read_text(encoding="utf-8").splitlines()
+                if line and not line.startswith("#") and ":" in line}
+        missing = sorted(want - set(T))
+        extra = sorted(n for n in set(T) - want if not n.endswith((".scale", ".input_scale")))
+        print("  reference layout: %d names, missing here %d, unexpected here %d"
+              % (len(want), len(missing), len(extra)))
+        for n in (missing + extra)[:10]:
+            print("   ", "missing" if n in missing else "extra  ", n)
+        bad += len(missing) + len(extra)
+    return bad
+
+
+# the block types src/kernels/ngram.cpp's format table reads; I8 is its FP8 (and NVFP4 x16) table, told apart by metadata
+PLE_TYPES = (Q.IQ4_NL, Q.Q4_0, Q.Q5_0, Q.Q5_1, Q.Q8_0, Q.BF16)
+
+
+def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.Random) -> int:
+    reader = GGUFReader(ple)
+    t = {x.name: x for x in reader.tensors}.get("per_layer_token_embd.weight")
+    if t is None:
+        print("  PLE: per_layer_token_embd.weight not in", ple.name)
+        return 1
+    width, rows = int(t.shape[0]), int(t.shape[1])
+    print("  PLE file: %s %s, %d rows x %d" % (ple.name, t.tensor_type.name, rows, width))
+    if t.tensor_type == Q.I8:
+        meta = {k: f.contents() for k, f in reader.fields.items() if k.startswith("strata.ple.")}
+        fmt = meta.get("strata.ple.format")
+        if fmt not in ("f8_e4m3", "nvfp4x16"):
+            print("  PLE: I8 table with strata.ple.format = %r; expected f8_e4m3 or nvfp4x16" % fmt)
+            return 1
+        scale = float(meta["strata.ple.scale"])
+        if fmt == "f8_e4m3":
+            def decode(row):
+                return torch.from_numpy(row.view(np.uint8).copy()).view(torch.float8_e4m3fn).float().numpy() * scale
+        else:
+            # nvfp4x16 row (nvfp4_local_pack.py): 8 B packed E2M1 codes + 1 B E4M3FN scale per 16 values
+            # (e.g. Qwen3.8: 90 B / 160 values, Qwen4 q4_lite: 72 B / 128 values).
+            _e2m1_lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                                  -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
+
+            def decode(row):
+                rb = np.asarray(row, dtype=np.uint8).reshape(-1)
+                if rb.size == 0 or rb.size % 9 != 0:
+                    raise ValueError("nvfp4x16 row byte width must be a positive multiple of 9, got %d" % rb.size)
+                n_groups = rb.size // 9
+                n_code_bytes = n_groups * 8
+                n_vals = n_groups * 16
+                codes, sc_bytes = rb[:n_code_bytes], rb[n_code_bytes:]
+                vals = np.empty(n_vals, dtype=np.float32)
+                vals[0::2] = _e2m1_lut[codes & 0x0F]
+                vals[1::2] = _e2m1_lut[(codes >> 4) & 0x0F]
+                sc = torch.from_numpy(sc_bytes.copy()).view(torch.float8_e4m3fn).float().numpy()
+                return (vals.reshape(n_groups, 16) * sc[:, None]).reshape(n_vals) * np.float32(scale)
+    elif t.tensor_type in PLE_TYPES:
+        def decode(row):
+            return quants.dequantize(row, t.tensor_type)
+    else:
+        print("  PLE: %s is not a table type the engine reads" % t.tensor_type.name)
+        return 1
+    table = np.asarray(t.data).reshape(rows, -1)
+    index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    shard0 = next(n for n in index if n.endswith(".ngram_embedding.shard_0.weight"))
+    global_scale_name = shard0.rsplit(".shard_", 1)[0] + ".weight_scale"
+    global_scale = None
+    if global_scale_name in index:
+        with safe_open(model / index[global_scale_name], framework="pt") as f:
+            global_scale = float(f.get_tensor(global_scale_name).float().reshape(-1)[0])
+    with safe_open(model / index[shard0], framework="pt") as f:
+        shard_rows = int(f.get_slice(shard0).get_shape()[0])
+    worst, sims = 1.0, []
+    for _ in range(samples):
+        r = rng.randrange(rows)
+        shard, off = divmod(r, shard_rows)
+        name = shard0.replace(".shard_0.weight", ".shard_%d.weight" % shard)
+        with safe_open(model / index[name], framework="pt") as f:
+            src = f.get_slice(name)[off:off + 1].float().numpy().reshape(-1)
+            sname = name.replace(".weight", ".weight_scale")
+            if sname in f.keys():
+                src = src * float(f.get_tensor(sname).float())
+            elif global_scale is not None:
+                src = src * global_scale
+        mine = decode(np.ascontiguousarray(table[r])).reshape(-1)
+        if not (np.all(np.isfinite(src)) and np.all(np.isfinite(mine))):
+            print("  PLE row %d contains non-finite values" % r)
+            return 1
+        cos = float(np.dot(src, mine) / (np.linalg.norm(src) * np.linalg.norm(mine) + 1e-30))
+        rel_err = float(np.max(np.abs(src - mine)) / (np.max(np.abs(src)) + 1e-30))
+        if t.tensor_type == Q.I8 and fmt == "f8_e4m3" and rel_err > 1e-5:
+            print("  PLE row %d FP8 scale/value mismatch: max rel_err %.4g" % (r, rel_err))
+            return 1
+        sims.append(cos)
+        worst = min(worst, cos)
+    print("  PLE rows vs FP8 source: cosine mean %.4f, worst %.4f over %d random rows"
+          % (float(np.mean(sims)), worst, samples))
+    return 0 if (np.isfinite(worst) and worst > 0.95) else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--gguf", required=True)
+    ap.add_argument("--ple-gguf")
+    ap.add_argument("--reference", help="an rco-allocation.txt listing the reference tensor names")
+    ap.add_argument("--samples", type=int, default=12)
+    a = ap.parse_args()
+    rng = random.Random(20260929)
+    model = pathlib.Path(a.model)
+    T = tensor_map(GGUFReader(a.gguf))
+    print("GGUF: %d tensors" % len(T))
+    print("experts, sampled:")
+    bad = check_experts(model, T, a.samples, rng)
+    print("dense policy:")
+    bad += check_policy(T, pathlib.Path(a.reference) if a.reference else None)
+    if a.ple_gguf:
+        print("PLE table:")
+        bad += check_ple(model, pathlib.Path(a.ple_gguf), 64, rng)
+    print("RESULT:", "OK" if bad == 0 else "%d problems" % bad)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
